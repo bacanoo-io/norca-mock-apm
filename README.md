@@ -14,7 +14,7 @@ A lightweight, single-instance mock APM server for local development, integratio
 - **Optional Required Headers:** `--require-header key=value` turns on an auth check: requests without the header get gRPC `Unauthenticated`, are not stored, and are counted as rejected.
 - **TLS and mTLS:** Plaintext by default; `--tls-cert`/`--tls-key` serve TLS (1.2 minimum), `--tls-client-ca` verifies client certificates. The negotiated TLS version, cipher, and the verified client identity are recorded per request.
 - **gzip:** Accepts gzip-compressed requests and records each request's `grpc-encoding`.
-- **Categorized Local Storage:** Saves incoming requests into distinct directories (`logs/`, `metrics/`, `traces/`) in Newline-Delimited JSON (NDJSON) format with canonical OTel field names.
+- **Categorized Local Storage:** Saves incoming requests into distinct directories (`logs/`, `metrics/`, `traces/`) in Newline-Delimited JSON (NDJSON) format, as the protobuf JSON mapping with the proto field names (`resource_spans`, `trace_id`).
 - **Single-Instance Lifecycle Control:** Robust CLI commands to manage the server lifecycle: `start`, `shutdown`, `restart`, `reset`, and `status`.
 - **Zero Runtime Dependencies:** Compiles into a single standalone binary for Windows, Linux, and macOS.
 - **Open Source:** Released under the permissive **MIT License**.
@@ -23,7 +23,7 @@ A lightweight, single-instance mock APM server for local development, integratio
 
 ## Installation & Build
 
-Requires **Go 1.25+**.
+Requires **Go 1.26+** (the `go` line of `go.mod`).
 
 ```bash
 # Clone the repository
@@ -112,6 +112,8 @@ norca-mock-apm search "regex:status_code\":\s*500" --category traces -d ./.norca
 norca-mock-apm search "payment error" --service billing-service --severity ERROR -d ./.norca-data
 ```
 
+The `trace_id` filter of the search API (`GET /api/v1/search?trace_id=...`, or `"trace_id"` in the POST body) is a substring match on the stored record, so pass the trace ID in its stored **base64** form (see [Directory & Data Layout](#directory--data-layout)); a hex trace ID matches nothing.
+
 #### HTTP API Search:
 ```bash
 # Vector search via POST /api/v1/search
@@ -149,7 +151,7 @@ Response format:
   "records": [
     {
       "_mock_meta": { "received_at": "...", "headers": { ... } },
-      "resourceSpans": [ ... ]
+      "resource_spans": [ ... ]
     }
   ]
 }
@@ -241,7 +243,7 @@ By default, data is saved into `./.norca-data` (configurable via `-d, --data-dir
     └── current.jsonl       # NDJSON records for received traces
 ```
 
-Each record in `current.jsonl` contains the standard OTel protobuf canonical JSON representation, wrapped with captured metadata:
+Each record in `current.jsonl` is the export request in the protobuf JSON mapping (`protojson` with the proto field names, unpopulated fields left out), wrapped with captured metadata:
 
 ```json
 {
@@ -261,11 +263,13 @@ Each record in `current.jsonl` contains the standard OTel protobuf canonical JSO
       "client_sans": ["DNS:agent.example.test"]
     }
   },
-  "resourceSpans": [ ... ]
+  "resource_spans": [ ... ]
 }
 ```
 
 `compression` is always present (`identity` when the request was not compressed); `tls` appears only on a TLS listener, and its `client_*` fields only when the client presented a verified certificate. Header values are stored unredacted.
+
+The field names are the proto names in snake_case (`resource_spans`, `scope_spans`, `trace_id`, `span_id`, `parent_span_id`, `time_unix_nano`, `severity_number`), not the lowerCamelCase of the OTLP/JSON wire format (`resourceSpans`, `traceId`). Byte fields follow the protobuf JSON mapping, so `trace_id` and `span_id` are **base64**, not the hex that OTLP/JSON, the W3C `traceparent` and most SDKs and logs show: the trace ID `4bf92f3577b34da6a3ce929d0e0e4736` is stored as `S/kvNXezTaajzpKdDg5HNg==`. Convert before comparing (Go: `base64.StdEncoding.EncodeToString(id[:])` on the 16 bytes; shell: `echo 4bf92f3577b34da6a3ce929d0e0e4736 | xxd -r -p | base64`). 64-bit integers such as `time_unix_nano` are JSON strings.
 
 ---
 
