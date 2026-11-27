@@ -19,11 +19,40 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
+// Stats counts the export requests seen since start or the last reset.
+// RejectedCount counts requests refused before storage, for example because
+// a required header was missing; they are not in the other counters.
 type Stats struct {
 	LogsCount      int64     `json:"logs_count"`
 	MetricsCount   int64     `json:"metrics_count"`
 	TracesCount    int64     `json:"traces_count"`
+	RejectedCount  int64     `json:"rejected_count"`
 	LastReceivedAt time.Time `json:"last_received_at,omitempty"`
+}
+
+// RequestMeta holds the transport facts of one export request. It is stored
+// as the record's _mock_meta object when metadata capture is enabled.
+type RequestMeta struct {
+	// Headers is the incoming gRPC metadata, values unredacted.
+	Headers map[string][]string
+	// PeerAddr is the client's address.
+	PeerAddr string
+	// Compression is the request's grpc-encoding ("identity" when the
+	// request was not compressed).
+	Compression string
+	// TLS is nil on a plaintext connection.
+	TLS *TLSMeta
+}
+
+// TLSMeta describes the TLS connection an export request arrived on.
+type TLSMeta struct {
+	Version    string `json:"version"`
+	Cipher     string `json:"cipher"`
+	ServerName string `json:"server_name,omitempty"`
+	// ClientCN and ClientSANs come from the verified client certificate;
+	// they are empty when the client sent none.
+	ClientCN   string   `json:"client_cn,omitempty"`
+	ClientSANs []string `json:"client_sans,omitempty"`
 }
 
 type Storage struct {
@@ -77,7 +106,7 @@ func (s *Storage) DataDir() string {
 	return s.dataDir
 }
 
-func (s *Storage) serializeToJSONL(msg proto.Message, meta map[string][]string, peerAddr string) ([]byte, error) {
+func (s *Storage) serializeToJSONL(msg proto.Message, meta RequestMeta) ([]byte, error) {
 	mOpts := protojson.MarshalOptions{
 		UseProtoNames:   true,
 		EmitUnpopulated: false,
@@ -97,8 +126,8 @@ func (s *Storage) serializeToJSONL(msg proto.Message, meta map[string][]string, 
 		return nil, fmt.Errorf("failed to unmarshal proto json to map: %w", err)
 	}
 
-	cleanHeaders := make(map[string]any, len(meta))
-	for k, v := range meta {
+	cleanHeaders := make(map[string]any, len(meta.Headers))
+	for k, v := range meta.Headers {
 		if len(v) == 1 {
 			cleanHeaders[k] = v[0]
 		} else {
@@ -106,11 +135,18 @@ func (s *Storage) serializeToJSONL(msg proto.Message, meta map[string][]string, 
 		}
 	}
 
-	protoObj["_mock_meta"] = map[string]any{
+	mockMeta := map[string]any{
 		"received_at": time.Now().UTC().Format(time.RFC3339Nano),
-		"peer_addr":   peerAddr,
+		"peer_addr":   meta.PeerAddr,
 		"headers":     cleanHeaders,
 	}
+	if meta.Compression != "" {
+		mockMeta["compression"] = meta.Compression
+	}
+	if meta.TLS != nil {
+		mockMeta["tls"] = meta.TLS
+	}
+	protoObj["_mock_meta"] = mockMeta
 
 	lineBytes, err := json.Marshal(protoObj)
 	if err != nil {
@@ -120,8 +156,10 @@ func (s *Storage) serializeToJSONL(msg proto.Message, meta map[string][]string, 
 	return lineBytes, nil
 }
 
-func (s *Storage) SaveLogs(ctx context.Context, req *collogspb.ExportLogsServiceRequest, meta map[string][]string, peerAddr string) error {
-	lineBytes, err := s.serializeToJSONL(req, meta, peerAddr)
+// SaveLogs appends req as one NDJSON line to logs/current.jsonl, wrapped
+// with meta when metadata capture is on.
+func (s *Storage) SaveLogs(ctx context.Context, req *collogspb.ExportLogsServiceRequest, meta RequestMeta) error {
+	lineBytes, err := s.serializeToJSONL(req, meta)
 	if err != nil {
 		return err
 	}
@@ -141,8 +179,10 @@ func (s *Storage) SaveLogs(ctx context.Context, req *collogspb.ExportLogsService
 	return nil
 }
 
-func (s *Storage) SaveMetrics(ctx context.Context, req *colmetricspb.ExportMetricsServiceRequest, meta map[string][]string, peerAddr string) error {
-	lineBytes, err := s.serializeToJSONL(req, meta, peerAddr)
+// SaveMetrics appends req as one NDJSON line to metrics/current.jsonl,
+// wrapped with meta when metadata capture is on.
+func (s *Storage) SaveMetrics(ctx context.Context, req *colmetricspb.ExportMetricsServiceRequest, meta RequestMeta) error {
+	lineBytes, err := s.serializeToJSONL(req, meta)
 	if err != nil {
 		return err
 	}
@@ -162,8 +202,10 @@ func (s *Storage) SaveMetrics(ctx context.Context, req *colmetricspb.ExportMetri
 	return nil
 }
 
-func (s *Storage) SaveTraces(ctx context.Context, req *coltracepb.ExportTraceServiceRequest, meta map[string][]string, peerAddr string) error {
-	lineBytes, err := s.serializeToJSONL(req, meta, peerAddr)
+// SaveTraces appends req as one NDJSON line to traces/current.jsonl,
+// wrapped with meta when metadata capture is on.
+func (s *Storage) SaveTraces(ctx context.Context, req *coltracepb.ExportTraceServiceRequest, meta RequestMeta) error {
+	lineBytes, err := s.serializeToJSONL(req, meta)
 	if err != nil {
 		return err
 	}
@@ -216,6 +258,14 @@ func (s *Storage) Reset() error {
 
 	s.stats = Stats{}
 	return s.ensureDirs()
+}
+
+// RecordRejected counts one export request that was refused before it
+// reached storage. Reset clears the counter together with the others.
+func (s *Storage) RecordRejected() {
+	s.statsMu.Lock()
+	s.stats.RejectedCount++
+	s.statsMu.Unlock()
 }
 
 func (s *Storage) GetStats() Stats {

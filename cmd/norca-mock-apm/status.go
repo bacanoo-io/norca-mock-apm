@@ -44,6 +44,16 @@ var statusCmd = &cobra.Command{
 		fmt.Printf("  gRPC Port:   :%d\n", inst.GRPCPort)
 		fmt.Printf("  Admin Port:  127.0.0.1:%d\n", inst.AdminPort)
 		fmt.Printf("  Data Dir:    %s\n", inst.DataDir)
+		// The listener settings come from the pid file, so they show even
+		// when the admin API does not answer.
+		fmt.Printf("  TLS:         %s\n", describeTLS(inst.Listener))
+		if inst.Listener.TLS {
+			fmt.Printf("  TLS Cert:    %s\n", inst.Listener.CertFile)
+		}
+		if inst.Listener.MTLS {
+			fmt.Printf("  Client CA:   %s\n", inst.Listener.ClientCAFile)
+		}
+		fmt.Printf("  Req. Hdrs:   %s\n", describeHeaderKeys(inst.Listener.RequiredHeaderKeys))
 		if st != nil {
 			fmt.Printf("  Uptime:      %.1fs\n", st.UptimeSeconds)
 			fmt.Println("--------------------------------------------------")
@@ -51,6 +61,7 @@ var statusCmd = &cobra.Command{
 			fmt.Printf("    Logs:      %d\n", st.Stats.LogsCount)
 			fmt.Printf("    Metrics:   %d\n", st.Stats.MetricsCount)
 			fmt.Printf("    Traces:    %d\n", st.Stats.TracesCount)
+			fmt.Printf("    Rejected:  %d\n", st.Stats.RejectedCount)
 			if !st.Stats.LastReceivedAt.IsZero() {
 				fmt.Printf("    Last Seen: %s\n", st.Stats.LastReceivedAt.Format(time.RFC3339))
 			}
@@ -63,4 +74,3 @@ var statusCmd = &cobra.Command{
 func init() {
 	rootCmd.AddCommand(statusCmd)
 }
-

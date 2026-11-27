@@ -11,7 +11,8 @@ Its primary objective is to act as a fully functional, standard OpenTelemetry (O
 - **Data Persistence:** Categorized filesystem storage (`logs/`, `metrics/`, `traces/`), structured in separate directories and files.
 - **Instance Management:** Strictly single-instance via PID lock and local IPC/admin endpoint.
 - **CLI Commands:** Dedicated CLI commands (`start`, `shutdown`, `restart`, `reset`, `status`).
-- **Connection Handling:** Standard OTLP gRPC collector compatibility, permissive metadata/headers handling (accepts all tokens/headers and captures them for test assertions).
+- **Connection Handling:** Standard OTLP gRPC collector compatibility, permissive metadata/headers handling by default (accepts all tokens/headers and captures them for test assertions), with an optional required-header check.
+- **Transport:** Plaintext by default; optional TLS (minimum 1.2) and mTLS; gzip-compressed requests accepted. Compression and TLS facts are recorded per request.
 
 ---
 
@@ -58,10 +59,23 @@ The server enforces an increased message size limit of 64MB (`MaxRecvMsgSize` / 
 
 Each incoming request is acknowledged with a successful status code and an empty response (`Export*ServiceResponse`), while the payload is serialized and written to disk.
 
+The gzip codec is registered, so gzip-compressed requests (`grpc-encoding: gzip`) are accepted on every listener.
+
 ### 2.2. Connection & Metadata Handling
 Telemetry clients (e.g., Go, Python, Java, Node.js, .NET OTel SDKs) connect via standard HTTP/2 gRPC channels:
-- **Permissive Ingest:** Any authentication headers (Bearer, Basic token, API key) or custom headers are accepted without rejection, ensuring local test setups run without authentication friction.
-- **Metadata Capturing:** The server captures incoming gRPC metadata and attaches it to the written record (optional flag/mode), enabling assertions on client headers during integration tests.
+- **Permissive Ingest (default):** Any authentication headers (Bearer, Basic token, API key) or custom headers are accepted without rejection, ensuring local test setups run without authentication friction.
+- **Required Headers (optional):** Each `--require-header key=value` adds a requirement: the request metadata must hold `key` (matched case-insensitively; gRPC lowercases metadata keys) with exactly `value` (one of the key's values must match; compared in constant time). A request that misses any requirement is answered with gRPC `Unauthenticated` before it reaches storage, so it is not written, and the `rejected_count` statistic is incremented. The error message and the warning log line name the failing keys only. Keys starting with `grpc-` or `:` are refused at startup, because gRPC keeps them out of the request metadata.
+- **Metadata Capturing:** The server captures incoming gRPC metadata and attaches it to the written record (`--with-meta`, default on), enabling assertions on client headers during integration tests. Header values are stored unredacted. It also records the request's `grpc-encoding` (`compression`, `identity` when uncompressed) and, on a TLS listener, the connection facts (`tls`).
+
+### 2.3. Transport Security
+- **Plaintext (default):** without `--tls-cert`, the listener speaks h2c.
+- **TLS:** `--tls-cert` and `--tls-key` (PEM) enable TLS with a minimum version of TLS 1.2. One flag without the other is a startup error.
+- **mTLS:** `--tls-client-ca` (PEM bundle, needs TLS) makes the server verify client certificates against that pool. `--tls-client-auth` selects the policy: `require` (default; Go `tls.RequireAndVerifyClientCert`) or `verify-if-given` (`tls.VerifyClientCertIfGiven`). Setting `--tls-client-auth` without `--tls-client-ca` is a startup error. A rejected handshake fails the client's call with `Unavailable`, and nothing is stored.
+- **Recorded identity:** `_mock_meta.tls` holds `version` (for example `TLS 1.3`), `cipher` (IANA name), `server_name` (SNI) and, when the client presented a certificate that verified, `client_cn` (subject CN) and `client_sans` (`DNS:`, `IP:`, `URI:`, `email:` prefixed), taken from the verified chain only.
+- **Validation before start:** `start` and `restart` load the certificate files and parse the headers before anything is started or stopped; a bad file or flag leaves a running instance untouched. File paths are made absolute, so a daemon started in another working directory finds them.
+
+### 2.4. Listener Settings and Redaction
+The active settings are written to `norca.pid` and returned by the admin `GET /status` endpoint as `listener`: `tls`, `mtls`, `client_auth`, `tls_cert_file`, `tls_key_file`, `tls_client_ca_file` and `required_header_keys`. Required header values never appear there. The foreground startup banner (also written to `daemon.log` in daemon mode) prints the required headers as `key=value`, with the value replaced by `***` when the key contains `auth`, `token`, `key`, `secret`, `password`, `cookie` or `credential`.
 
 ---
 
@@ -93,11 +107,20 @@ Incoming telemetry payloads are separated into category-specific directories in 
     "_mock_meta": {
       "received_at": "2026-11-14T20:25:00.123Z",
       "peer_addr": "127.0.0.1:54321",
-      "headers": { "authorization": "***" }
+      "headers": { "authorization": "Bearer test-token" },
+      "compression": "identity",
+      "tls": {
+        "version": "TLS 1.3",
+        "cipher": "TLS_AES_128_GCM_SHA256",
+        "server_name": "localhost",
+        "client_cn": "norca-agent",
+        "client_sans": ["DNS:agent.example.test", "URI:spiffe://example.test/agent"]
+      }
     },
     "resourceSpans": [ ... ]
   }
   ```
+  Header values are stored as received (a test tool asserts on them). `compression` is always present; `tls` only on a TLS listener; `client_cn`/`client_sans` only when the client presented a verified certificate.
 
 ---
 
@@ -115,15 +138,20 @@ The server runs strictly as a **single instance**. A lock file and a local admin
      - `--data-dir, -d`: Directory where telemetry files are saved (default: `./.norca-data`).
      - `--daemon, -b`: Run in background mode.
      - `--format`: Output format (`jsonl` [default], `raw-proto`).
+     - `--tls-cert`, `--tls-key`: PEM server certificate and key; together they enable TLS (default: plaintext).
+     - `--tls-client-ca`: PEM CA bundle for client certificates; enables mTLS (default: none).
+     - `--tls-client-auth`: `require` (default with `--tls-client-ca`) or `verify-if-given`.
+     - `--require-header key=value`: Repeatable required metadata header (default: none, all requests accepted).
 
 2. `norca-mock-apm shutdown`
    - **Description:** Reads the running instance PID/admin endpoint, executes a graceful shutdown, flushes file buffers, and removes lock files.
 
 3. `norca-mock-apm restart`
    - **Description:** Gracefully stops the running instance (if running) and launches a fresh instance with the specified configuration.
+   - **Flags:** the listener flags of `start` (`--tls-*`, `--require-header`) and `--daemon` (default: on). The new instance does not inherit the stopped instance's settings; the flags are validated before the running instance is stopped.
 
 4. `norca-mock-apm reset`
-   - **Description:** Purges all collected records in `logs/`, `metrics/`, and `traces/` without restarting the server or breaking open gRPC connections. Essential for test teardown / cleanup between individual test cases.
+   - **Description:** Purges all collected records in `logs/`, `metrics/`, and `traces/` and zeroes all counters, including `rejected_count`, without restarting the server or breaking open gRPC connections. Essential for test teardown / cleanup between individual test cases.
 
 5. `norca-mock-apm search [query]`
    - **Description:** Searches collected logs, metrics, and traces using exact substring, regular expressions (`regex:...`), or semantic vector similarity (TF-IDF & Cosine Similarity). Operates via the running instance's Admin API or directly on disk if offline.
@@ -137,7 +165,7 @@ The server runs strictly as a **single instance**. A lock file and a local admin
      - `--limit, -l`: Maximum number of results.
 
 6. `norca-mock-apm status`
-   - **Description:** Checks if an instance is running, uptime, active listening port, and counts of collected log, metric, and trace batches.
+   - **Description:** Checks if an instance is running, uptime, active listening port, the listener settings (TLS on/off, mTLS policy, certificate paths, required header keys; read from `norca.pid`, so shown even when the admin API does not answer), and counts of collected log, metric, and trace batches and of rejected requests.
 
 ---
 
@@ -164,3 +192,10 @@ The server runs strictly as a **single instance**. A lock file and a local admin
    - Verify files are created in the respective `logs/`, `metrics/`, and `traces/` folders with valid NDJSON content.
    - Execute `norca-mock-apm reset` and assert directories are cleared while client connections remain healthy.
    - Test `restart` and `shutdown` CLI cycles.
+3. **Transport and Auth Testing:**
+   - Certificates come from an ephemeral CA created in the test (`crypto/x509`); no key material is committed.
+   - TLS round trip records `_mock_meta.tls`; plaintext records none.
+   - mTLS (`require` and `verify-if-given`) accepts a client certificate from the client CA and records `client_cn`/`client_sans`, and rejects a client without a certificate (`require`) or with one from another CA; rejected clients store nothing.
+   - A gzip-compressed export records `compression: gzip`, an uncompressed one `identity`.
+   - Required headers: missing or wrong headers get `Unauthenticated`, are not stored, increment `rejected_count`, and leak no value in the error or log; matching headers are stored.
+   - The TLS tests connect over `127.0.0.1`; on hosts whose antivirus intercepts loopback TLS, run them in a Linux container.

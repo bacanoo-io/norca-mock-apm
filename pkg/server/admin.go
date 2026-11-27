@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bacanoo-io/norca-mock-apm/pkg/instance"
 	"github.com/bacanoo-io/norca-mock-apm/pkg/search"
 	"github.com/bacanoo-io/norca-mock-apm/pkg/storage"
 )
@@ -23,6 +24,9 @@ type StatusResponse struct {
 	UptimeSeconds float64       `json:"uptime_seconds"`
 	StartedAt     time.Time     `json:"started_at"`
 	Stats         storage.Stats `json:"stats"`
+	// Listener lists the active gRPC listener settings; required headers
+	// appear by key only.
+	Listener instance.Listener `json:"listener"`
 }
 
 type QueryResponse struct {
@@ -43,18 +47,36 @@ type AdminServer struct {
 	adminPort  int
 	pid        int
 	startedAt  time.Time
+	listener   instance.Listener
 	shutdownCh chan struct{}
 	mu         sync.Mutex
 }
 
-func NewAdminServer(adminPort, grpcPort, pid int, s *storage.Storage, shutdownCh chan struct{}) *AdminServer {
+// AdminConfig configures the admin API.
+type AdminConfig struct {
+	AdminPort int
+	GRPCPort  int
+	PID       int
+	Storage   *storage.Storage
+	// Listener is reported by /status.
+	Listener instance.Listener
+	// ShutdownCh receives a value when /shutdown is called.
+	ShutdownCh chan struct{}
+}
+
+// NewAdminServer builds the loopback admin API; Serve starts it.
+func NewAdminServer(cfg AdminConfig) *AdminServer {
 	srv := &AdminServer{
-		storage:    s,
-		grpcPort:   grpcPort,
-		adminPort:  adminPort,
-		pid:        pid,
+		storage:    cfg.Storage,
+		grpcPort:   cfg.GRPCPort,
+		adminPort:  cfg.AdminPort,
+		pid:        cfg.PID,
 		startedAt:  time.Now().UTC(),
-		shutdownCh: shutdownCh,
+		listener:   cfg.Listener,
+		shutdownCh: cfg.ShutdownCh,
+	}
+	if srv.listener.RequiredHeaderKeys == nil {
+		srv.listener.RequiredHeaderKeys = []string{}
 	}
 
 	mux := http.NewServeMux()
@@ -71,7 +93,7 @@ func NewAdminServer(adminPort, grpcPort, pid int, s *storage.Storage, shutdownCh
 	mux.HandleFunc("/api/v1/search", srv.handleSearch)
 
 	srv.httpServer = &http.Server{
-		Addr:    fmt.Sprintf("127.0.0.1:%d", adminPort),
+		Addr:    fmt.Sprintf("127.0.0.1:%d", cfg.AdminPort),
 		Handler: mux,
 	}
 
@@ -100,6 +122,7 @@ func (s *AdminServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 		UptimeSeconds: time.Since(s.startedAt).Seconds(),
 		StartedAt:     s.startedAt,
 		Stats:         s.storage.GetStats(),
+		Listener:      s.listener,
 	}
 
 	w.Header().Set("Content-Type", "application/json")

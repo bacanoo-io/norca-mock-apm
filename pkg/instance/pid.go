@@ -17,6 +17,26 @@ type Info struct {
 	AdminPort int       `json:"admin_port"`
 	DataDir   string    `json:"data_dir"`
 	StartedAt time.Time `json:"started_at"`
+	Listener  Listener  `json:"listener"`
+}
+
+// Listener describes the security settings of the OTLP gRPC listener. It is
+// written to the pid file and returned by the admin status endpoint, so it
+// never holds a required header's value: only its key.
+type Listener struct {
+	// TLS is true when the gRPC listener serves TLS instead of plaintext.
+	TLS bool `json:"tls"`
+	// MTLS is true when client certificates are verified against a client CA.
+	MTLS bool `json:"mtls"`
+	// ClientAuth is the client certificate policy when MTLS is true:
+	// "require" or "verify-if-given".
+	ClientAuth   string `json:"client_auth,omitempty"`
+	CertFile     string `json:"tls_cert_file,omitempty"`
+	KeyFile      string `json:"tls_key_file,omitempty"`
+	ClientCAFile string `json:"tls_client_ca_file,omitempty"`
+	// RequiredHeaderKeys lists the metadata keys every export request must
+	// carry with the configured value. Empty means no header check.
+	RequiredHeaderKeys []string `json:"required_header_keys"`
 }
 
 func PidFilePath(dataDir string) string {
@@ -76,4 +96,3 @@ func IsProcessAlive(pid int) bool {
 	// We'll provide a platform-aware or signal check where possible.
 	return checkProcessAlive(proc)
 }
-

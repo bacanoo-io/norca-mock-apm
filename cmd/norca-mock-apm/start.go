@@ -28,6 +28,11 @@ var startCmd = &cobra.Command{
 			return fmt.Errorf("invalid data dir: %w", err)
 		}
 
+		grpcCfg, err := listenerOpts.grpcConfig()
+		if err != nil {
+			return err
+		}
+
 		// Check if already running
 		if existing, err := instance.Read(absDir); err == nil && existing != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
@@ -43,19 +48,20 @@ var startCmd = &cobra.Command{
 		}
 
 		if daemonMode {
-			return runDaemon(absDir)
+			return runDaemon(absDir, grpcCfg)
 		}
 
-		return runForeground(absDir)
+		return runForeground(absDir, grpcCfg)
 	},
 }
 
 func init() {
 	startCmd.Flags().BoolVarP(&daemonMode, "daemon", "b", false, "Run server in the background (daemon mode)")
+	addListenerFlags(startCmd)
 	rootCmd.AddCommand(startCmd)
 }
 
-func runDaemon(absDir string) error {
+func runDaemon(absDir string, grpcCfg server.GRPCConfig) error {
 	exe, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("failed to get executable path: %w", err)
@@ -70,11 +76,16 @@ func runDaemon(absDir string) error {
 	if !includeMeta {
 		newArgs = append(newArgs, "--with-meta=false")
 	}
+	newArgs = append(newArgs, daemonArgs(grpcCfg, listenerOpts.requireHeaders)...)
 
 	cmd := exec.Command(exe, newArgs...)
 	cmd.Dir = filepath.Dir(absDir)
 	instance.SetDaemonProcAttr(cmd)
 
+	// The child creates the data dir too late for its own log file.
+	if err := os.MkdirAll(absDir, 0o755); err != nil {
+		return fmt.Errorf("creating data dir: %w", err)
+	}
 	logFile, err := os.OpenFile(filepath.Join(absDir, "daemon.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 	if err == nil {
 		cmd.Stdout = logFile
@@ -99,6 +110,8 @@ func runDaemon(absDir string) error {
 			fmt.Printf("  PID:        %d\n", st.PID)
 			fmt.Printf("  gRPC Port:  %d\n", st.GRPCPort)
 			fmt.Printf("  Admin Port: %d\n", st.AdminPort)
+			fmt.Printf("  TLS:        %s\n", describeTLS(st.Listener))
+			fmt.Printf("  Req. Hdrs:  %s\n", describeHeaderKeys(st.Listener.RequiredHeaderKeys))
 			fmt.Printf("  Data Dir:   %s\n", absDir)
 			return nil
 		}
@@ -107,7 +120,7 @@ func runDaemon(absDir string) error {
 	return fmt.Errorf("server process started (PID: %d), but did not respond within 5 seconds", cmd.Process.Pid)
 }
 
-func runForeground(absDir string) error {
+func runForeground(absDir string, grpcCfg server.GRPCConfig) error {
 	stor, err := storage.NewStorage(absDir, includeMeta)
 	if err != nil {
 		return fmt.Errorf("failed to initialize storage: %w", err)
@@ -132,6 +145,7 @@ func runForeground(absDir string) error {
 		AdminPort: adminPort,
 		DataDir:   absDir,
 		StartedAt: time.Now().UTC(),
+		Listener:  grpcCfg.Listener(),
 	}
 
 	if err := instance.Write(absDir, instInfo); err != nil {
@@ -140,8 +154,18 @@ func runForeground(absDir string) error {
 	defer instance.Remove(absDir)
 
 	shutdownCh := make(chan struct{}, 1)
-	grpcSrv := server.NewGRPCServer(grpcPort, stor)
-	adminSrv := server.NewAdminServer(adminPort, grpcPort, pid, stor, shutdownCh)
+	grpcSrv, err := server.NewGRPCServer(grpcPort, stor, grpcCfg)
+	if err != nil {
+		return err
+	}
+	adminSrv := server.NewAdminServer(server.AdminConfig{
+		AdminPort:  adminPort,
+		GRPCPort:   grpcPort,
+		PID:        pid,
+		Storage:    stor,
+		Listener:   instInfo.Listener,
+		ShutdownCh: shutdownCh,
+	})
 
 	go func() {
 		if err := grpcSrv.Serve(grpcListener); err != nil && err != net.ErrClosed {
@@ -163,6 +187,8 @@ func runForeground(absDir string) error {
 	fmt.Printf("  Admin Port: 127.0.0.1:%d\n", adminPort)
 	fmt.Printf("  Data Dir:   %s\n", absDir)
 	fmt.Printf("  Metadata:   %v\n", includeMeta)
+	fmt.Printf("  TLS:        %s\n", describeTLS(instInfo.Listener))
+	fmt.Printf("  Req. Hdrs:  %s\n", describeHeaders(grpcCfg.RequiredHeaders))
 	fmt.Println("==================================================")
 	fmt.Println("Press Ctrl+C or execute 'norca-mock-apm shutdown' to stop.")
 

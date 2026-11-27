@@ -2,9 +2,11 @@ package storage
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -56,7 +58,7 @@ func TestStorage_SaveAndReset(t *testing.T) {
 			},
 		},
 	}
-	if err := stor.SaveLogs(ctx, logReq, dummyMeta, "127.0.0.1:12345"); err != nil {
+	if err := stor.SaveLogs(ctx, logReq, RequestMeta{Headers: dummyMeta, PeerAddr: "127.0.0.1:12345"}); err != nil {
 		t.Fatalf("SaveLogs failed: %v", err)
 	}
 
@@ -79,7 +81,7 @@ func TestStorage_SaveAndReset(t *testing.T) {
 			},
 		},
 	}
-	if err := stor.SaveMetrics(ctx, metricReq, dummyMeta, "127.0.0.1:12345"); err != nil {
+	if err := stor.SaveMetrics(ctx, metricReq, RequestMeta{Headers: dummyMeta, PeerAddr: "127.0.0.1:12345"}); err != nil {
 		t.Fatalf("SaveMetrics failed: %v", err)
 	}
 
@@ -102,7 +104,7 @@ func TestStorage_SaveAndReset(t *testing.T) {
 			},
 		},
 	}
-	if err := stor.SaveTraces(ctx, traceReq, dummyMeta, "127.0.0.1:12345"); err != nil {
+	if err := stor.SaveTraces(ctx, traceReq, RequestMeta{Headers: dummyMeta, PeerAddr: "127.0.0.1:12345"}); err != nil {
 		t.Fatalf("SaveTraces failed: %v", err)
 	}
 
@@ -193,7 +195,7 @@ func TestStorage_ConcurrentWrites(t *testing.T) {
 						},
 					},
 				}
-				_ = stor.SaveLogs(ctx, logReq, nil, "127.0.0.1:0")
+				_ = stor.SaveLogs(ctx, logReq, RequestMeta{PeerAddr: "127.0.0.1:0"})
 			}
 		}(i)
 	}
@@ -212,5 +214,77 @@ func TestStorage_ConcurrentWrites(t *testing.T) {
 	}
 	if len(records) != int(expected) {
 		t.Fatalf("expected %d records from file, got %d", expected, len(records))
+	}
+}
+
+func TestStorage_SaveRequestMeta(t *testing.T) {
+	tests := []struct {
+		name            string
+		meta            RequestMeta
+		wantCompression string
+		wantTLS         *TLSMeta
+	}{
+		{
+			name: "plaintext without compression",
+			meta: RequestMeta{PeerAddr: "127.0.0.1:1"},
+		},
+		{
+			name:            "gzip over mtls",
+			meta:            RequestMeta{PeerAddr: "127.0.0.1:2", Compression: "gzip", TLS: &TLSMeta{Version: "TLS 1.3", Cipher: "TLS_AES_128_GCM_SHA256", ClientCN: "agent", ClientSANs: []string{"DNS:agent.test"}}},
+			wantCompression: "gzip",
+			wantTLS:         &TLSMeta{Version: "TLS 1.3", Cipher: "TLS_AES_128_GCM_SHA256", ClientCN: "agent", ClientSANs: []string{"DNS:agent.test"}},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stor, err := NewStorage(t.TempDir(), true)
+			if err != nil {
+				t.Fatalf("NewStorage: %v", err)
+			}
+			if err := stor.SaveTraces(t.Context(), &coltracepb.ExportTraceServiceRequest{}, tt.meta); err != nil {
+				t.Fatalf("SaveTraces: %v", err)
+			}
+			records, err := stor.ReadRecords("traces", 0)
+			if err != nil || len(records) != 1 {
+				t.Fatalf("ReadRecords: %d records, err %v", len(records), err)
+			}
+
+			var got struct {
+				Meta struct {
+					Compression string   `json:"compression"`
+					TLS         *TLSMeta `json:"tls"`
+				} `json:"_mock_meta"`
+			}
+			if err := json.Unmarshal(records[0], &got); err != nil {
+				t.Fatalf("unmarshal record: %v", err)
+			}
+			if got.Meta.Compression != tt.wantCompression {
+				t.Errorf("compression = %q, want %q", got.Meta.Compression, tt.wantCompression)
+			}
+			if !reflect.DeepEqual(got.Meta.TLS, tt.wantTLS) {
+				t.Errorf("tls = %+v, want %+v", got.Meta.TLS, tt.wantTLS)
+			}
+		})
+	}
+}
+
+func TestStorage_RecordRejected(t *testing.T) {
+	stor, err := NewStorage(t.TempDir(), true)
+	if err != nil {
+		t.Fatalf("NewStorage: %v", err)
+	}
+
+	stor.RecordRejected()
+	stor.RecordRejected()
+	if got := stor.GetStats(); got.RejectedCount != 2 || got.LogsCount != 0 || !got.LastReceivedAt.IsZero() {
+		t.Fatalf("after two rejections: %+v", got)
+	}
+
+	if err := stor.Reset(); err != nil {
+		t.Fatalf("Reset: %v", err)
+	}
+	if got := stor.GetStats().RejectedCount; got != 0 {
+		t.Fatalf("RejectedCount after reset = %d, want 0", got)
 	}
 }

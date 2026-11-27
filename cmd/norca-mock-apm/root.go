@@ -20,6 +20,9 @@ var rootCmd = &cobra.Command{
 	Long: `NORCA Mock APM is a lightweight, single-instance mock server that receives
 OpenTelemetry logs, metrics, and traces over gRPC (OTLP v1) and stores them
 into categorized files on disk for easy assertion in tests.`,
+	// Execute prints the error once; a flag error should not dump the usage.
+	SilenceUsage:  true,
+	SilenceErrors: true,
 }
 
 func Execute() {
@@ -35,4 +38,3 @@ func init() {
 	rootCmd.PersistentFlags().IntVar(&adminPort, "admin-port", 4319, "Port for local admin/control API")
 	rootCmd.PersistentFlags().BoolVar(&includeMeta, "with-meta", true, "Include request metadata (headers, peer addr, timestamp) in stored JSON records")
 }
-
