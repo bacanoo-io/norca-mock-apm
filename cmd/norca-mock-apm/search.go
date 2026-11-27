@@ -140,4 +140,3 @@ func init() {
 
 	rootCmd.AddCommand(searchCmd)
 }
-

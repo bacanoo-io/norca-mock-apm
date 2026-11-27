@@ -73,4 +73,3 @@ var shutdownCmd = &cobra.Command{
 func init() {
 	rootCmd.AddCommand(shutdownCmd)
 }
-

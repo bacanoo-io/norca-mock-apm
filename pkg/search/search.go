@@ -10,16 +10,16 @@ import (
 
 // QueryOptions defines the parameters for filtering and searching telemetry records.
 type QueryOptions struct {
-	Category    string    `json:"category"`    // "logs", "metrics", "traces", or "all" / ""
-	Query       string    `json:"query"`       // Search query (text terms, regex, or semantic sentence)
-	Mode        string    `json:"mode"`        // "text" (default), "vector" (TF-IDF cosine similarity), or "hybrid"
-	ServiceName string    `json:"service"`     // Filter by resource service.name
-	Severity    string    `json:"severity"`    // Filter by log severity (e.g. "ERROR", "WARN")
-	TraceID     string    `json:"trace_id"`    // Filter by specific traceId
-	Since       time.Time `json:"since"`       // Filter records received after this time
-	Until       time.Time `json:"until"`       // Filter records received before this time
-	MinScore    float64   `json:"min_score"`   // Minimum score for vector/similarity search (0.0 to 1.0)
-	Limit       int       `json:"limit"`       // Maximum number of results to return
+	Category    string    `json:"category"`  // "logs", "metrics", "traces", or "all" / ""
+	Query       string    `json:"query"`     // Search query (text terms, regex, or semantic sentence)
+	Mode        string    `json:"mode"`      // "text" (default), "vector" (TF-IDF cosine similarity), or "hybrid"
+	ServiceName string    `json:"service"`   // Filter by resource service.name
+	Severity    string    `json:"severity"`  // Filter by log severity (e.g. "ERROR", "WARN")
+	TraceID     string    `json:"trace_id"`  // Filter by specific traceId
+	Since       time.Time `json:"since"`     // Filter records received after this time
+	Until       time.Time `json:"until"`     // Filter records received before this time
+	MinScore    float64   `json:"min_score"` // Minimum score for vector/similarity search (0.0 to 1.0)
+	Limit       int       `json:"limit"`     // Maximum number of results to return
 }
 
 // ResultItem represents a single matched record with its relevance score.
@@ -216,4 +216,3 @@ func ScoreText(recordStr string, opt QueryOptions, vec *Vectorizer) (float64, bo
 		return 0.0, false
 	}
 }
-

@@ -24,4 +24,3 @@ func checkProcessAlive(p *os.Process) bool {
 	const stillActive = 259
 	return exitCode == stillActive
 }
-

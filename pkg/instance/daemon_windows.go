@@ -16,4 +16,3 @@ func SetDaemonProcAttr(cmd *exec.Cmd) {
 		CreationFlags: CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS,
 	}
 }
-

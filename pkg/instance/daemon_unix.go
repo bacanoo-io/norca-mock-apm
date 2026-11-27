@@ -12,4 +12,3 @@ func SetDaemonProcAttr(cmd *exec.Cmd) {
 		Setpgid: true,
 	}
 }
-
